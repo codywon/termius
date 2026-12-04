@@ -260,9 +260,9 @@ fun AiSettingsDialog(
                                                                 }
                                                             }
                                                             val status = if (list.isNotEmpty()) "成功获取 ${list.size} 个模型" else "未能解析到模型列表"
-                                                            status to list
+                                                            status to list.toList()
                                                         } else {
-                                                            "拉取失败 (HTTP $code)" to emptyList()
+                                                            "拉取失败 (HTTP $code)" to emptyList<String>()
                                                         }
                                                     } finally {
                                                         conn?.disconnect()

@@ -1010,7 +1010,7 @@ fun AiChatScreen(
                                 }
                             }
                             Text(
-                                text = formatFileSize(file.sizeBytes),
+                                text = AttachmentReader.formatFileSize(file.sizeBytes),
                                 style = TextStyle(fontSize = 10.sp, color = theme.textMuted, fontFamily = FontFamily.Monospace)
                             )
                         }
