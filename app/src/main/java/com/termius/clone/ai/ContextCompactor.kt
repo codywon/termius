@@ -97,7 +97,8 @@ object ContextCompactor {
     fun buildCompactedMessagesJson(
         systemContent: String,
         historyList: List<AiChatMessage>,
-        config: AiAgentConfig
+        config: AiAgentConfig,
+        imageResolver: (String) -> String = { it }
     ): JSONArray {
         val messagesJson = JSONArray()
 
@@ -135,7 +136,7 @@ object ContextCompactor {
         val thresholdLimit = (window * config.compactionThreshold).toInt()
 
         if (totalEstimatedTokens < thresholdLimit) {
-            appendNormalizedMessages(messagesJson, validHistory)
+            appendNormalizedMessages(messagesJson, validHistory, imageResolver)
             return mergeConsecutiveSameRoleMessages(messagesJson)
         }
 
@@ -183,7 +184,7 @@ object ContextCompactor {
             )
         }
 
-        appendNormalizedMessages(messagesJson, recentHistory)
+        appendNormalizedMessages(messagesJson, recentHistory, imageResolver)
         return mergeConsecutiveSameRoleMessages(messagesJson)
     }
 
@@ -193,7 +194,11 @@ object ContextCompactor {
      * 2. 安全处理多模态图文与附件文本；
      * 3. 避免紧跟 system 的孤立 assistant 造成严格网关 400。
      */
-    private fun appendNormalizedMessages(messagesJson: JSONArray, list: List<AiChatMessage>) {
+    private fun appendNormalizedMessages(
+        messagesJson: JSONArray,
+        list: List<AiChatMessage>,
+        imageResolver: (String) -> String = { it }
+    ) {
         val nonSystemList = list.filter {
             it.role != "system" && (
                 it.safeContent.isNotBlank() ||
@@ -234,7 +239,9 @@ object ContextCompactor {
                     })
                 }
                 for (imgData in msg.safeImages) {
-                    val formattedUrl = if (imgData.startsWith("data:") || imgData.startsWith("http")) imgData else "data:image/jpeg;base64,$imgData"
+                    val resolvedImg = imageResolver(imgData)
+                    if (resolvedImg.isBlank()) continue
+                    val formattedUrl = if (resolvedImg.startsWith("data:") || resolvedImg.startsWith("http")) resolvedImg else "data:image/jpeg;base64,$resolvedImg"
                     contentArray.put(JSONObject().apply {
                         put("type", "image_url")
                         put("image_url", JSONObject().apply {

@@ -94,13 +94,22 @@ object ChatImageLoader {
             val cacheKey = "${sha1(source)}@$maxDimension"
             memoryCache.get(cacheKey)?.let { return@withContext it }
 
-            val bitmap: ImageBitmap? = when {
-                source.startsWith("data:", ignoreCase = true) || looksLikeRawBase64(source) ->
-                    ImageUtils.decodeBase64ToImageBitmap(source, maxDimension)
+            val resolvedSource = if (source.startsWith(com.termius.clone.data.local.AiConfigManager.BLOB_TOKEN_PREFIX)) {
+                com.termius.clone.data.local.AiConfigManager(context).resolveBlob(source)
+            } else {
+                source
+            }
+            if (resolvedSource.isBlank() || resolvedSource.startsWith(com.termius.clone.data.local.AiConfigManager.BLOB_TOKEN_PREFIX)) {
+                return@withContext null
+            }
 
-                source.startsWith("http://", ignoreCase = true) ||
-                        source.startsWith("https://", ignoreCase = true) -> {
-                    val file = downloadToCache(context, source) ?: return@withContext null
+            val bitmap: ImageBitmap? = when {
+                resolvedSource.startsWith("data:", ignoreCase = true) || looksLikeRawBase64(resolvedSource) ->
+                    ImageUtils.decodeBase64ToImageBitmap(resolvedSource, maxDimension)
+
+                resolvedSource.startsWith("http://", ignoreCase = true) ||
+                        resolvedSource.startsWith("https://", ignoreCase = true) -> {
+                    val file = downloadToCache(context, resolvedSource) ?: return@withContext null
                     decodeFile(file, maxDimension)
                 }
 

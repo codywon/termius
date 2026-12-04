@@ -64,8 +64,12 @@ fun SettingsScreen() {
     var showTerminalThemeDialog by remember { mutableStateOf(false) }
 
     val aiConfigManager = remember { com.termius.clone.data.local.AiConfigManager(context) }
-    var aiConfig by remember { mutableStateOf(aiConfigManager.loadConfig()) }
+    var aiConfig by remember { mutableStateOf(com.termius.clone.data.model.AiAgentConfig()) }
     var showAiSettingsDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        aiConfig = withContext(Dispatchers.IO) { aiConfigManager.loadConfig() }
+    }
 
     // 交互优化：从系统设置或授权弹窗返回时自动刷新电池优化状态与未知应用安装授权状态
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -710,9 +714,23 @@ fun SettingsScreen() {
             initialConfig = aiConfig,
             onDismiss = { showAiSettingsDialog = false },
             onSaveConfig = { newConfig ->
-                aiConfig = newConfig
-                aiConfigManager.saveConfig(newConfig)
-                Toast.makeText(context, if (Strings.isZh) "AI 配置已保存" else "AI settings saved", Toast.LENGTH_SHORT).show()
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            aiConfigManager.saveConfig(newConfig)
+                        }
+                        aiConfig = newConfig
+                        Toast.makeText(context, if (Strings.isZh) "AI 配置已保存" else "AI settings saved", Toast.LENGTH_SHORT).show()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Toast.makeText(
+                            context,
+                            if (Strings.isZh) "AI 配置加密保存失败: ${e.message}" else "Save AI settings failed: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
         )
     }

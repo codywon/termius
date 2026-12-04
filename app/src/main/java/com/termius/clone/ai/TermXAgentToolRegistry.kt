@@ -3,13 +3,11 @@ package com.termius.clone.ai
 import android.content.Context
 import android.util.Log
 import com.termius.clone.data.local.AppDatabase
-import com.termius.clone.data.model.AuthType
 import com.termius.clone.data.model.DangerousActionRequest
 import com.termius.clone.data.model.HostEntity
 import com.termius.clone.data.model.SystemEnvInfo
-import com.termius.clone.data.security.KeyVaultManager
 import com.termius.clone.terminal.session.SessionManager
-import com.termius.clone.terminal.session.SshSession
+import com.termius.clone.terminal.session.SshClientFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,8 +20,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.direct.Session
-import net.schmizz.sshj.transport.verification.PromiscuousVerifier
-import net.schmizz.sshj.userauth.password.PasswordUtils
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
@@ -248,11 +244,13 @@ class TermXAgentToolRegistry(
     @Volatile
     var currentAiSessionId: String? = null
 
-    private fun currentSessionKey(): String =
-        currentAiSessionId?.takeIf { it.isNotBlank() } ?: DEFAULT_SESSION_KEY
+    private fun currentSessionKey(sessionId: String? = null): String =
+        sessionId?.takeIf { it.isNotBlank() }
+            ?: currentAiSessionId?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_SESSION_KEY
 
-    fun getActiveTargetHost(): HostEntity? {
-        val key = currentSessionKey()
+    fun getActiveTargetHost(sessionId: String? = null): HostEntity? {
+        val key = currentSessionKey(sessionId)
         val explicitId = selectedHostIdBySession[key] ?: return null
         val host = try {
             runBlocking(Dispatchers.IO) {
@@ -267,8 +265,8 @@ class TermXAgentToolRegistry(
         return host
     }
 
-    fun setActiveTargetHost(host: HostEntity?) {
-        val key = currentSessionKey()
+    fun setActiveTargetHost(host: HostEntity?, sessionId: String? = null) {
+        val key = currentSessionKey(sessionId)
         if (host == null) {
             selectedHostIdBySession.remove(key)
         } else {
@@ -277,12 +275,12 @@ class TermXAgentToolRegistry(
         }
     }
 
-    suspend fun resolveTargetHost(): HostEntity? = ensureTargetHost()
+    suspend fun resolveTargetHost(sessionId: String? = null): HostEntity? = ensureTargetHost(sessionId)
 
     /**
      * 核心工具执行派发器
      */
-    suspend fun executeTool(name: String, argsJson: String): String = withContext(Dispatchers.IO) {
+    suspend fun executeTool(name: String, argsJson: String, sessionId: String? = null): String = withContext(Dispatchers.IO) {
         val args = try {
             JSONObject(argsJson)
         } catch (_: Exception) {
@@ -292,8 +290,8 @@ class TermXAgentToolRegistry(
         try {
             when (name) {
                 "list_saved_hosts" -> handleListSavedHosts()
-                "select_target_host" -> handleSelectTargetHost(args.optLong("hostId", 0L))
-                "detect_host_environment" -> handleDetectHostEnvironment()
+                "select_target_host" -> handleSelectTargetHost(args.optLong("hostId", 0L), sessionId)
+                "detect_host_environment" -> handleDetectHostEnvironment(sessionId)
                 "execute_shell_command" -> {
                     val cmd = args.optString("command", "")
                         .ifBlank { args.optString("cmd", "") }
@@ -303,7 +301,7 @@ class TermXAgentToolRegistry(
                         .ifBlank { if (!argsJson.trim().startsWith("{")) argsJson.trim() else "" }
                         .trim()
                     val timeout = args.optInt("timeoutSeconds", 15)
-                    handleExecuteShellCommand(cmd, timeout)
+                    handleExecuteShellCommand(cmd, timeout, sessionId)
                 }
                 "read_active_terminal_screen" -> handleReadActiveTerminalScreen()
                 "web_search" -> {
@@ -341,20 +339,20 @@ class TermXAgentToolRegistry(
         return sb.toString()
     }
 
-    private suspend fun handleSelectTargetHost(hostId: Long): String {
+    private suspend fun handleSelectTargetHost(hostId: Long, sessionId: String? = null): String {
         if (hostId <= 0L) {
             return "错误: 请提供有效的主机 ID。"
         }
         val host = db.hostDao().getHostById(hostId)
             ?: return "错误: 未找到 ID 为 $hostId 的主机配置。"
 
-        selectedHostIdBySession[currentSessionKey()] = host.id
+        selectedHostIdBySession[currentSessionKey(sessionId)] = host.id
         cachedEnvInfoByHostId.remove(host.id)
         return "已成功切换目标主机为: 【${host.label}】(${host.username}@${host.hostname}:${host.port})。后续命令将在此主机执行。"
     }
 
-    private suspend fun ensureTargetHost(): HostEntity? {
-        val key = currentSessionKey()
+    private suspend fun ensureTargetHost(sessionId: String? = null): HostEntity? {
+        val key = currentSessionKey(sessionId)
         val explicitHostId = selectedHostIdBySession[key]
         if (explicitHostId != null) {
             val latestHost = db.hostDao().getHostById(explicitHostId)
@@ -377,12 +375,12 @@ class TermXAgentToolRegistry(
             return anyActive.host
         }
 
-        // 再次回退数据库中第一台主机
-        return db.hostDao().getAllHostsSync().firstOrNull()
+        // 无活跃终端会话且未显式选定主机时返回 null，避免静默连上数据库第一台生产主机
+        return null
     }
 
-    private suspend fun handleDetectHostEnvironment(): String {
-        val host = ensureTargetHost()
+    private suspend fun handleDetectHostEnvironment(sessionId: String? = null): String {
+        val host = ensureTargetHost(sessionId)
             ?: return "无法探测环境: 当前没有可用或已选中的主机。请先通过 list_saved_hosts 选择目标主机。"
 
         // 执行复合轻量环境探测脚本
@@ -453,11 +451,11 @@ class TermXAgentToolRegistry(
         """.trimIndent()
     }
 
-    private suspend fun handleExecuteShellCommand(command: String, timeoutSeconds: Int): String {
+    private suspend fun handleExecuteShellCommand(command: String, timeoutSeconds: Int, sessionId: String? = null): String {
         if (command.isBlank()) return "命令不能为空。"
 
-        val host = ensureTargetHost()
-            ?: return "无法执行命令: 未指定目标主机，且本地没有任何可用主机。请先添加主机。"
+        val host = ensureTargetHost(sessionId)
+            ?: return "无法执行命令: 当前未连接任何终端会话且未选定目标主机。请先调用 list_saved_hosts 查看主机并经用户确认后使用 select_target_host 选择。"
 
         // ==========================================
         // 核心安全护栏：Human-in-the-Loop 审批拦截
@@ -550,66 +548,27 @@ class TermXAgentToolRegistry(
             return@withContext executeViaClient(activeClient, command, timeoutSec)
         }
 
-        // 2. 建立临时连接
-        com.termius.clone.TermiusApplication.setupBouncyCastle()
-        val client = SSHClient().apply {
-            connectTimeout = 15_000
-            timeout = 30_000
-            addHostKeyVerifier(PromiscuousVerifier())
-        }
-        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                try {
-                    client.disconnect()
-                } catch (_: Exception) {}
-            }
-        }
-
+        // 2. 建立临时连接（统一走 TOFU 指纹校验与三模式鉴权）
+        var client: SSHClient? = null
+        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
         try {
             coroutineContext.ensureActive()
-            client.connect(host.hostname, host.port)
-            val username = host.username
-            val hostPassword = KeyVaultManager.decrypt(host.password)
-            val hostPrivateKey = KeyVaultManager.decrypt(host.privateKey)
-            val hostPassphrase = KeyVaultManager.decrypt(host.passphrase)
-
-            when (host.authType) {
-                AuthType.PASSWORD -> client.authPassword(username, hostPassword)
-                AuthType.KEY -> {
-                    if (hostPrivateKey.isNotBlank()) {
-                        val kp = if (hostPassphrase.isNotBlank()) {
-                            client.loadKeys(hostPrivateKey, null, PasswordUtils.createOneOff(hostPassphrase.toCharArray()))
-                        } else {
-                            client.loadKeys(hostPrivateKey, null, null)
+            val identity = host.identityId?.let { db.identityDao().getIdentityById(it) }
+            client = SshClientFactory.connectAndAuthenticate(
+                host = host,
+                identity = identity,
+                connectTimeoutMs = 15_000,
+                readTimeoutMs = 30_000,
+                onClientCreated = { created ->
+                    cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                        if (cause != null) {
+                            try {
+                                created.disconnect()
+                            } catch (_: Exception) {}
                         }
-                        client.authPublickey(username, kp)
-                    } else {
-                        client.authPassword(username, hostPassword)
                     }
                 }
-                AuthType.IDENTITY_REF -> {
-                    val identity = host.identityId?.let { db.identityDao().getIdentityById(it) }
-                    if (identity != null) {
-                        val authUser = identity.username.ifBlank { username }
-                        val idPassword = KeyVaultManager.decrypt(identity.password)
-                        val idPrivateKey = KeyVaultManager.decrypt(identity.privateKey)
-                        val idPassphrase = KeyVaultManager.decrypt(identity.passphrase)
-                        if (idPrivateKey.isNotBlank()) {
-                            val kp = if (idPassphrase.isNotBlank()) {
-                                client.loadKeys(idPrivateKey, null, PasswordUtils.createOneOff(idPassphrase.toCharArray()))
-                            } else {
-                                client.loadKeys(idPrivateKey, null, null)
-                            }
-                            client.authPublickey(authUser, kp)
-                        } else {
-                            client.authPassword(authUser, idPassword)
-                        }
-                    } else {
-                        client.authPassword(username, hostPassword)
-                    }
-                }
-            }
-
+            )
             coroutineContext.ensureActive()
             return@withContext executeViaClient(client, command, timeoutSec)
         } catch (e: CancellationException) {
@@ -620,7 +579,10 @@ class TermXAgentToolRegistry(
         } finally {
             cancelHandle?.dispose()
             try {
-                client.disconnect()
+                client?.disconnect()
+            } catch (_: Exception) {}
+            try {
+                client?.close()
             } catch (_: Exception) {}
         }
     }

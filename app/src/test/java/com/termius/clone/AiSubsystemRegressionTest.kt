@@ -76,6 +76,70 @@ class AiSubsystemRegressionTest {
         assertNull(DangerousActionGuard.checkCommandRisk("df -h && ls -la /etc/", "prod"))
         assertNull(DangerousActionGuard.checkCommandRisk("python3 -c \"print(1 + 1)\"", "prod"))
         assertNull(DangerousActionGuard.checkCommandRisk("python3 -c \"print(1 + 1)\" && ls /etc/", "prod"))
+        assertNull(DangerousActionGuard.checkCommandRisk("bash -c \"echo ok\"", "prod"))
+    }
+
+    @Test
+    fun dangerousGuardCatchesShellWrapperAndPathBypasses() {
+        val bashWrap = DangerousActionGuard.checkCommandRisk("bash -c \"rm -rf /\"", "prod")
+        assertNotNull(bashWrap)
+        assertEquals(RiskLevel.CRITICAL, bashWrap!!.riskLevel)
+
+        val sudoShWrap = DangerousActionGuard.checkCommandRisk("sudo sh -c 'rm -rf /var'", "prod")
+        assertNotNull(sudoShWrap)
+        assertEquals(RiskLevel.CRITICAL, sudoShWrap!!.riskLevel)
+
+        val absPathRm = DangerousActionGuard.checkCommandRisk("/bin/rm -rf /", "prod")
+        assertNotNull(absPathRm)
+        assertEquals(RiskLevel.CRITICAL, absPathRm!!.riskLevel)
+
+        val escapedRm = DangerousActionGuard.checkCommandRisk("\\rm -rf /", "prod")
+        assertNotNull(escapedRm)
+        assertEquals(RiskLevel.CRITICAL, escapedRm!!.riskLevel)
+
+        val sudoFlagRm = DangerousActionGuard.checkCommandRisk("sudo -u root rm -rf /", "prod")
+        assertNotNull(sudoFlagRm)
+        assertEquals(RiskLevel.CRITICAL, sudoFlagRm!!.riskLevel)
+
+        val manySudoFlags = "sudo " + (1..30).joinToString(" ") { "-a" } + " echo ok"
+        assertNull(DangerousActionGuard.checkCommandRisk(manySudoFlags, "prod"))
+    }
+
+    @Test
+    fun reasoningRejectionDetectionDoesNotTriggerPassthroughEnable() {
+        assertTrue(TermXAgentClient.isReasoningPassthroughRejected("invalid field: reasoning_content"))
+        assertFalse(TermXAgentClient.isReasoningPassthroughRejected("The `reasoning_content` in the thinking mode must be passed back to the API."))
+        assertTrue(TermXAgentClient.isReasoningPassthroughRequired("invalid field: reasoning_content"))
+    }
+
+    @Test
+    fun contextCompactorResolvesBlobTokensLazilyOnlyForKeptMessages() {
+        val config = AiAgentConfig(contextWindow = 4096, compactionThreshold = 0.7)
+        val longText = "排查服务器高负载原因与磁盘IO异常定位分析细节 ".repeat(200)
+        val history = listOf(
+            AiChatMessage(role = "user", content = "旧图: $longText", images = listOf("txblob:old_token_hash")),
+            AiChatMessage(role = "assistant", content = "旧分析: $longText"),
+            AiChatMessage(role = "user", content = "第2轮问题"),
+            AiChatMessage(role = "assistant", content = "第2轮回复"),
+            AiChatMessage(role = "user", content = "第3轮问题"),
+            AiChatMessage(role = "assistant", content = "第3轮回复"),
+            AiChatMessage(role = "user", content = "第4轮问题"),
+            AiChatMessage(role = "assistant", content = "第4轮回复"),
+            AiChatMessage(role = "user", content = "新图", images = listOf("txblob:recent_token_hash"))
+        )
+        val resolvedTokens = mutableListOf<String>()
+        val compacted = ContextCompactor.buildCompactedMessagesJson(
+            systemContent = "系统提示",
+            historyList = history,
+            config = config,
+            imageResolver = { token ->
+                resolvedTokens.add(token)
+                "data:image/png;base64,iVBORw0KGgo="
+            }
+        )
+        assertTrue(resolvedTokens.contains("txblob:recent_token_hash"))
+        assertFalse("被压缩的早期历史图片不得展开读盘", resolvedTokens.contains("txblob:old_token_hash"))
+        assertTrue(compacted.toString().contains("data:image/png;base64,iVBORw0KGgo="))
     }
 
     @Test

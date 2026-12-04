@@ -396,7 +396,6 @@ fun TerminalView(
             val unusedTick = renderTick // 订阅触发 Compose 刷新
             val buffer = session.terminalBuffer
             val theme = terminalTheme
-            buffer.theme = theme
 
             val defaultBg = theme.background
             val defaultFg = theme.foreground

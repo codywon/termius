@@ -1,9 +1,8 @@
 package com.termius.clone.sftp
 
-import com.termius.clone.data.model.AuthType
 import com.termius.clone.data.model.HostEntity
 import com.termius.clone.data.model.IdentityEntity
-import com.termius.clone.data.security.KeyVaultManager
+import com.termius.clone.terminal.session.SshClientFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -15,9 +14,6 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.RemoteResourceInfo
 import net.schmizz.sshj.sftp.SFTPClient
-import net.schmizz.sshj.transport.verification.PromiscuousVerifier
-import net.schmizz.sshj.userauth.keyprovider.KeyProvider
-import net.schmizz.sshj.userauth.password.PasswordUtils
 import net.schmizz.sshj.xfer.InMemoryDestFile
 import net.schmizz.sshj.xfer.InMemorySourceFile
 import java.io.ByteArrayInputStream
@@ -92,62 +88,15 @@ class SftpClientManager {
         // 建立新连接前先安全关闭旧连接，杜绝连接与心跳线程泄漏
         closeClientsQuietly()
 
-        com.termius.clone.TermiusApplication.setupBouncyCastle()
-        val client = SSHClient()
+        val client = SshClientFactory.connectAndAuthenticate(
+            host = host,
+            identity = identity,
+            connectTimeoutMs = 15_000,
+            readTimeoutMs = 15_000,
+            keepAliveIntervalSec = 15
+        )
         var newSftp: SFTPClient? = null
         try {
-            client.addHostKeyVerifier(PromiscuousVerifier())
-            client.connectTimeout = 15_000
-            client.timeout = 15_000
-            client.connect(host.hostname, host.port)
-            // 开启 SSH 心跳保活，防止移动网络 NAT 超时切断连接
-            try {
-                client.connection.keepAlive.setKeepAliveInterval(15)
-            } catch (_: Exception) {}
-
-            val username = if (host.authType == AuthType.IDENTITY_REF && identity != null) {
-                identity.username
-            } else {
-                host.username
-            }
-
-            when (host.authType) {
-                AuthType.PASSWORD -> {
-                    val decryptedPassword = KeyVaultManager.decrypt(host.password)
-                    client.authPassword(username, decryptedPassword)
-                }
-                AuthType.KEY -> {
-                    val decryptedKey = KeyVaultManager.decrypt(host.privateKey)
-                    val decryptedPassphrase = KeyVaultManager.decrypt(host.passphrase)
-                    val keyProvider: KeyProvider = if (decryptedPassphrase.isNotEmpty()) {
-                        client.loadKeys(decryptedKey, null, PasswordUtils.createOneOff(decryptedPassphrase.toCharArray()))
-                    } else {
-                        client.loadKeys(decryptedKey, null, null)
-                    }
-                    client.authPublickey(username, keyProvider)
-                }
-                AuthType.IDENTITY_REF -> {
-                    if (identity != null) {
-                        val decryptedKey = KeyVaultManager.decrypt(identity.privateKey)
-                        if (decryptedKey.isNotEmpty()) {
-                            val decryptedPassphrase = KeyVaultManager.decrypt(identity.passphrase)
-                            val keyProvider: KeyProvider = if (decryptedPassphrase.isNotEmpty()) {
-                                client.loadKeys(decryptedKey, null, PasswordUtils.createOneOff(decryptedPassphrase.toCharArray()))
-                            } else {
-                                client.loadKeys(decryptedKey, null, null)
-                            }
-                            client.authPublickey(username, keyProvider)
-                        } else {
-                            val decryptedPassword = KeyVaultManager.decrypt(identity.password)
-                            client.authPassword(username, decryptedPassword)
-                        }
-                    } else {
-                        val decryptedPassword = KeyVaultManager.decrypt(host.password)
-                        client.authPassword(username, decryptedPassword)
-                    }
-                }
-            }
-
             newSftp = client.newSFTPClient()
             sshClient = client
             sftpClient = newSftp
@@ -182,7 +131,10 @@ class SftpClientManager {
     /**
      * 线程安全且具备网络自愈重试的 SFTP 执行模板
      */
-    private suspend fun <T> withSftp(block: (SFTPClient) -> T): T = withContext(Dispatchers.IO) {
+    private suspend fun <T> withSftp(
+        allowRetry: Boolean = true,
+        block: (SFTPClient) -> T
+    ): T = withContext(Dispatchers.IO) {
         sftpMutex.withLock {
             coroutineContext.ensureActive()
             val host = lastHost
@@ -198,7 +150,7 @@ class SftpClientManager {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (isNetworkDisconnection(e) && host != null) {
+                if (allowRetry && isNetworkDisconnection(e) && host != null) {
                     coroutineContext.ensureActive()
                     closeClientsQuietly()
                     connectInternal(host, lastIdentity)
@@ -282,13 +234,17 @@ class SftpClientManager {
 
     suspend fun downloadFile(remotePath: String, localFile: File) = withContext(Dispatchers.IO) {
         withSftp { client ->
+            if (localFile.exists()) {
+                localFile.delete()
+            }
             client.get(remotePath, localFile.absolutePath)
         }
     }
 
     suspend fun downloadToStream(remotePath: String, outputStream: OutputStream) = withContext(Dispatchers.IO) {
+        // 不可回退的外部输出流禁用盲目重连重试，防止半截流重传造成内容拼接损坏
         val dest = StreamDestFile(outputStream)
-        withSftp { client ->
+        withSftp(allowRetry = false) { client ->
             client.get(remotePath, dest)
         }
     }
@@ -340,15 +296,15 @@ class SftpClientManager {
     }
 
     suspend fun readTextFile(remotePath: String): String = withContext(Dispatchers.IO) {
-        val dest = BoundedMemoryDestFile(MAX_TEXT_FILE_BYTES)
-        withSftp { client ->
+        val bytes = withSftp { client ->
             val remoteSize = runCatching { client.stat(remotePath).size }.getOrNull()
             if (remoteSize != null && remoteSize > MAX_TEXT_FILE_BYTES) {
                 throw IllegalStateException("文件过大（超过 ${MAX_TEXT_FILE_BYTES / (1024 * 1024)} MB），暂不支持在线编辑，请下载后查看")
             }
+            val dest = BoundedMemoryDestFile(MAX_TEXT_FILE_BYTES)
             client.get(remotePath, dest)
+            dest.bytes
         }
-        val bytes = dest.bytes
         val checkLen = minOf(bytes.size, 8192)
         for (i in 0 until checkLen) {
             if (bytes[i] == 0.toByte()) {
@@ -419,7 +375,7 @@ private class MemorySourceFile(
 /**
  * 带体积上限的内存目标文件接收，防止超大文本读取引发 OOM
  */
-private class BoundedMemoryDestFile(
+internal class BoundedMemoryDestFile(
     private val maxBytes: Long
 ) : InMemoryDestFile() {
     private val stream = ByteArrayOutputStream()

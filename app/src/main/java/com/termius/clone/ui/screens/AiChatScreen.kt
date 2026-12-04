@@ -2,7 +2,7 @@ package com.termius.clone.ui.screens
 
 import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -22,7 +22,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.termius.clone.data.model.AiAgentConfig
+import com.termius.clone.util.AttachedFileInfo
+import com.termius.clone.util.AttachmentReader
 import com.termius.clone.util.ChatContentSanitizer
+import com.termius.clone.util.IMAGE_UNDECODABLE_NOTICE
 import com.termius.clone.util.ImageUtils
 import com.termius.clone.util.Strings
 import kotlinx.coroutines.Dispatchers
@@ -82,9 +86,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import java.io.BufferedInputStream
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.util.UUID
 
 /**
@@ -103,15 +104,31 @@ fun AiChatScreen(
     val db = remember { AppDatabase.getDatabase(context) }
     val configManager = remember { AiConfigManager(context) }
 
-    var aiConfig by remember { mutableStateOf(configManager.loadConfig()) }
+    var aiConfig by remember { mutableStateOf(AiAgentConfig()) }
     var showSettingsDialog by remember { mutableStateOf(false) }
 
-    // 多会话状态
-    var sessions by remember { mutableStateOf(configManager.loadSessions()) }
-    var currentSessionId by remember { mutableStateOf(configManager.getCurrentSessionId()) }
+    // 多会话状态（异步从磁盘加载，避免首帧阻塞主线程）
+    var sessions by remember { mutableStateOf<List<AiChatSession>>(emptyList()) }
+    var currentSessionId by remember { mutableStateOf("") }
     val currentSession = sessions.find { it.id == currentSessionId } ?: sessions.firstOrNull()
 
-    var messages by remember { mutableStateOf(configManager.loadMessages(currentSessionId)) }
+    var messages by remember { mutableStateOf<List<AiChatMessage>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        val (loadedConfig, loadedSessions, loadedSid, loadedMessages) = withContext(Dispatchers.IO) {
+            val cfg = configManager.loadConfig()
+            val sess = configManager.loadSessions()
+            val sid = configManager.getCurrentSessionId()
+            val msgs = configManager.loadMessages(sid)
+            listOf(cfg, sess, sid, msgs)
+        }
+        aiConfig = loadedConfig as AiAgentConfig
+        @Suppress("UNCHECKED_CAST")
+        sessions = loadedSessions as List<AiChatSession>
+        currentSessionId = loadedSid as String
+        @Suppress("UNCHECKED_CAST")
+        messages = loadedMessages as List<AiChatMessage>
+    }
     var inputText by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
@@ -132,11 +149,17 @@ fun AiChatScreen(
     val currentActionText = if (isCurrentSessionActive) executionState.currentActionText else ""
     val pendingApprovalRequest = if (isCurrentSessionActive) executionState.pendingApprovalRequest else null
 
-    // 当后台执行完成时自动从数据库重载当前会话消息
+    // 当后台执行完成时自动从磁盘重载当前会话消息
     LaunchedEffect(executionState.isGenerating) {
-        if (!executionState.isGenerating && executionState.sessionId == currentSessionId) {
-            messages = configManager.loadMessages(currentSessionId)
-            sessions = configManager.loadSessions()
+        val targetSid = currentSessionId
+        if (!executionState.isGenerating && targetSid.isNotBlank() && executionState.sessionId == targetSid) {
+            val (loadedMsgs, loadedSess) = withContext(Dispatchers.IO) {
+                configManager.loadMessages(targetSid) to configManager.loadSessions()
+            }
+            if (currentSessionId == targetSid) {
+                messages = loadedMsgs
+                sessions = loadedSess
+            }
         }
     }
 
@@ -147,13 +170,11 @@ fun AiChatScreen(
     var previewingImage by remember { mutableStateOf<ImageBitmap?>(null) } // 全屏大图预览状态
 
     val handleSelectedUri: (Uri) -> Unit = { uri ->
-        scope.launch(Dispatchers.IO) {
-            val fileInfo = getFileInfoFromUri(context, uri)
-            if (fileInfo != null) {
-                withContext(Dispatchers.Main) {
-                    attachedFile = fileInfo
-                }
+        scope.launch {
+            val fileInfo = withContext(Dispatchers.IO) {
+                AttachmentReader.getFileInfoFromUri(context, uri)
             }
+            attachedFile = fileInfo
         }
     }
 
@@ -185,15 +206,28 @@ fun AiChatScreen(
     // 切换会话
     val switchSession: (String) -> Unit = { targetId ->
         currentSessionId = targetId
-        configManager.setCurrentSessionId(targetId)
-        messages = configManager.loadMessages(targetId)
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                configManager.setCurrentSessionId(targetId)
+                configManager.loadMessages(targetId)
+            }
+            if (currentSessionId == targetId) {
+                messages = loaded
+            }
+        }
     }
 
     // 新建会话
     val createSession: () -> Unit = {
-        val created = configManager.createNewSession()
-        sessions = configManager.loadSessions()
-        switchSession(created.id)
+        scope.launch {
+            val (created, loadedSess) = withContext(Dispatchers.IO) {
+                val c = configManager.createNewSession()
+                c to configManager.loadSessions()
+            }
+            sessions = loadedSess
+            currentSessionId = created.id
+            messages = emptyList()
+        }
     }
 
     // 监测是否处于列表最底部附近 (容差 2 个 items，避免打扰用户手动上翻查阅历史)
@@ -231,7 +265,8 @@ fun AiChatScreen(
     val sendMessage: (String) -> Unit = { rawPrompt ->
         val prompt = rawPrompt.trim()
         val curAttached = attachedFile
-        val canProceed = (prompt.isNotBlank() || curAttached != null) &&
+        val canProceed = currentSessionId.isNotBlank() &&
+            (prompt.isNotBlank() || curAttached != null) &&
             !isGenerating &&
             !isPreparingAttachment &&
             pendingApprovalRequest == null
@@ -269,7 +304,7 @@ fun AiChatScreen(
                                     )
                                 }
                             } else {
-                                val fileContentText = readFileContentText(context, curAttached.uri, maxChars = 8000)
+                                val fileContentText = AttachmentReader.readFileContentText(context, curAttached.uri, maxChars = 8000)
                                 AiChatMessage(
                                     role = "user",
                                     content = prompt,
@@ -300,8 +335,15 @@ fun AiChatScreen(
                         updatedMessages = updatedList,
                         onSessionUpdated = {
                             if (currentSessionId == targetSessionId) {
-                                messages = configManager.loadMessages(targetSessionId)
-                                sessions = configManager.loadSessions()
+                                scope.launch {
+                                    val (loadedMsgs, loadedSess) = withContext(Dispatchers.IO) {
+                                        configManager.loadMessages(targetSessionId) to configManager.loadSessions()
+                                    }
+                                    if (currentSessionId == targetSessionId) {
+                                        messages = loadedMsgs
+                                        sessions = loadedSess
+                                    }
+                                }
                             }
                         }
                     )
@@ -344,8 +386,15 @@ fun AiChatScreen(
                         updatedMessages = retriedList,
                         onSessionUpdated = {
                             if (currentSessionId == targetSessionId) {
-                                messages = configManager.loadMessages(targetSessionId)
-                                sessions = configManager.loadSessions()
+                                scope.launch {
+                                    val (loadedMsgs, loadedSess) = withContext(Dispatchers.IO) {
+                                        configManager.loadMessages(targetSessionId) to configManager.loadSessions()
+                                    }
+                                    if (currentSessionId == targetSessionId) {
+                                        messages = loadedMsgs
+                                        sessions = loadedSess
+                                    }
+                                }
                             }
                         }
                     )
@@ -380,11 +429,18 @@ fun AiChatScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        if (renameSessionTitle.isNotBlank()) {
-                            configManager.renameSession(currentSessionId, renameSessionTitle.trim())
-                            sessions = configManager.loadSessions()
-                        }
+                        val title = renameSessionTitle.trim()
+                        val targetSid = currentSessionId
                         showRenameDialog = false
+                        if (title.isNotBlank() && targetSid.isNotBlank()) {
+                            scope.launch {
+                                val updatedSessions = withContext(Dispatchers.IO) {
+                                    configManager.renameSession(targetSid, title)
+                                    configManager.loadSessions()
+                                }
+                                sessions = updatedSessions
+                            }
+                        }
                     }
                 ) {
                     Text("确定", color = theme.primary, fontWeight = FontWeight.Bold)
@@ -419,10 +475,13 @@ fun AiChatScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
+                        val targetSid = currentSessionId
                         showClearConfirmDialog = false
-                        AgentExecutionManager.cancelIfSession(currentSessionId)
+                        AgentExecutionManager.cancelIfSession(targetSid)
                         messages = emptyList()
-                        configManager.clearMessages(currentSessionId)
+                        scope.launch(Dispatchers.IO) {
+                            configManager.clearMessages(targetSid)
+                        }
                     }
                 ) {
                     Text("清空", color = Color(0xFFDC2626), fontWeight = FontWeight.Bold)
@@ -461,9 +520,14 @@ fun AiChatScreen(
                         sessionToDelete = null
                         if (toDelId != null) {
                             AgentExecutionManager.cancelIfSession(toDelId)
-                            val nextId = configManager.deleteSession(toDelId)
-                            sessions = configManager.loadSessions()
-                            switchSession(nextId)
+                            scope.launch {
+                                val (nextId, updatedSessions) = withContext(Dispatchers.IO) {
+                                    val nid = configManager.deleteSession(toDelId)
+                                    nid to configManager.loadSessions()
+                                }
+                                sessions = updatedSessions
+                                switchSession(nextId)
+                            }
                         }
                     }
                 ) {
@@ -1109,7 +1173,8 @@ fun AiChatScreen(
 
                     Spacer(modifier = Modifier.width(6.dp))
 
-                    val canSend = (inputText.isNotBlank() || attachedFile != null) &&
+                    val canSend = currentSessionId.isNotBlank() &&
+                        (inputText.isNotBlank() || attachedFile != null) &&
                         !isGenerating &&
                         !isPreparingAttachment &&
                         pendingApprovalRequest == null
@@ -1197,8 +1262,22 @@ fun AiChatScreen(
             initialConfig = aiConfig,
             onDismiss = { showSettingsDialog = false },
             onSaveConfig = { newConfig ->
-                aiConfig = newConfig
-                configManager.saveConfig(newConfig)
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            configManager.saveConfig(newConfig)
+                        }
+                        aiConfig = newConfig
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Toast.makeText(
+                            context,
+                            if (Strings.isZh) "AI 配置加密保存失败: ${e.message}" else "Save AI settings failed: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
         )
     }
@@ -1472,7 +1551,7 @@ private fun AiChatMessageItem(
                                             if (message.safeAttachedFileName.isNotBlank()) append(message.safeAttachedFileName)
                                             if (message.attachedFileSize > 0L) {
                                                 if (isNotEmpty()) append(" · ")
-                                                append(formatFileSize(message.attachedFileSize))
+                                                append(AttachmentReader.formatFileSize(message.attachedFileSize))
                                             }
                                         }
                                         if (message.safeImages.isNotEmpty()) {
@@ -1518,7 +1597,7 @@ private fun AiChatMessageItem(
                                                         if (message.attachedFileSize > 0L) {
                                                             Spacer(modifier = Modifier.height(2.dp))
                                                             Text(
-                                                                text = formatFileSize(message.attachedFileSize),
+                                                                text = AttachmentReader.formatFileSize(message.attachedFileSize),
                                                                 style = TextStyle(fontSize = 10.sp, color = Color.White.copy(alpha = 0.80f), fontFamily = FontFamily.Monospace)
                                                             )
                                                         }
@@ -1606,118 +1685,4 @@ private fun AiChatMessageItem(
             }
         }
     }
-}
-
-data class AttachedFileInfo(
-    val uri: Uri,
-    val name: String,
-    val sizeBytes: Long,
-    val extension: String,
-    val isImage: Boolean = false,
-    val base64Data: String? = null
-)
-
-private fun getFileInfoFromUri(context: Context, uri: Uri): AttachedFileInfo? {
-    var name = "unknown_file"
-    var size = 0L
-    try {
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-            if (cursor.moveToFirst()) {
-                if (nameIndex != -1) name = cursor.getString(nameIndex) ?: name
-                if (sizeIndex != -1) size = cursor.getLong(sizeIndex)
-            }
-        }
-    } catch (_: Exception) {}
-
-    if (name == "unknown_file" || name.isBlank()) {
-        uri.lastPathSegment?.let { segment ->
-            val clean = segment.substringAfterLast('/')
-            if (clean.isNotBlank()) name = clean
-        }
-    }
-
-    val isImg = ImageUtils.isImageUri(context, uri, name)
-    val ext = name.substringAfterLast('.', "").lowercase()
-    val finalName = if (isImg && !name.contains('.')) {
-        "$name.jpg"
-    } else {
-        name
-    }
-
-    val base64 = if (isImg) {
-        ImageUtils.compressAndEncodeImageUri(context, uri)
-    } else {
-        null
-    }
-    return AttachedFileInfo(uri, finalName, size, ext, isImage = isImg, base64Data = base64)
-}
-
-private const val IMAGE_UNDECODABLE_NOTICE =
-    "【该图片附件因编码格式不被本机支持，未能完成预览转码；已阻止以纯文本方式展开其二进制内容，避免出现乱码。请换用 PNG/JPEG 截图或另存后重新发送。】"
-
-private fun readFileContentText(context: Context, uri: Uri, maxChars: Int = 8000): String {
-    return try {
-        // 1. 全方位图片守卫：若是图片，绝不以文本流形式打开，彻底消灭乱码
-        if (ImageUtils.isImageUri(context, uri)) {
-            return IMAGE_UNDECODABLE_NOTICE
-        }
-
-        // 2. MIME 类型安全探测拦截
-        val mimeType = try { context.contentResolver.getType(uri) } catch (_: Exception) { null }
-        if (mimeType != null && (mimeType.startsWith("image/") || mimeType.startsWith("audio/") || mimeType.startsWith("video/") || mimeType.contains("octet-stream") || mimeType.contains("zip"))) {
-            return "【检测到该文件为二进制文件，已阻止以纯文本形式读取以防乱码】"
-        }
-
-        // 3. 基于 BufferedReader 的流式定长读取与前 512 字节 NUL 守卫 (杜绝百兆大文件 readBytes OOM)
-        context.contentResolver.openInputStream(uri)?.use { rawStream ->
-            val buffered = BufferedInputStream(rawStream, 8192)
-            buffered.mark(512)
-            val head = ByteArray(512)
-            var headLen = 0
-            while (headLen < head.size) {
-                val n = buffered.read(head, headLen, head.size - headLen)
-                if (n <= 0) break
-                headLen += n
-            }
-            var nullByteCount = 0
-            for (i in 0 until headLen) {
-                if (head[i] == 0.toByte()) nullByteCount++
-            }
-            if (nullByteCount > 2) {
-                return "【检测到该文件包含底层二进制数据，已阻止以文本形式展开以防乱码】"
-            }
-            buffered.reset()
-
-            val reader = BufferedReader(InputStreamReader(buffered, Charsets.UTF_8))
-            val sb = StringBuilder(minOf(maxChars, 4096))
-            val charBuf = CharArray(2048)
-            while (sb.length < maxChars) {
-                val toRead = minOf(charBuf.size, maxChars - sb.length)
-                val readChars = reader.read(charBuf, 0, toRead)
-                if (readChars == -1) break
-                sb.append(charBuf, 0, readChars)
-            }
-            val truncated = sb.length >= maxChars && reader.read() != -1
-            if (truncated) {
-                sb.toString() + "\n\n...[文件内容过长，TermX 已截取前 $maxChars 字符]..."
-            } else {
-                sb.toString()
-            }
-        } ?: "无法读取文件流"
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        "读取文件失败: ${e.message}"
-    }
-}
-
-private fun formatFileSize(bytes: Long): String {
-    if (bytes <= 0) return "0 B"
-    if (bytes < 1024) return "$bytes B"
-    val kb = bytes / 1024.0
-    if (kb < 1024) return String.format(java.util.Locale.US, "%.1f KB", kb)
-    val mb = kb / 1024.0
-    return String.format(java.util.Locale.US, "%.1f MB", mb)
 }

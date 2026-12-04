@@ -202,11 +202,19 @@ fun SftpScreen(
                 isLoading = true
                 try {
                     withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            sftpManager.downloadToStream(targetItem.path, out)
-                        } ?: throw IllegalStateException(
-                            if (Strings.isZh) "无法创建目标文件流" else "Cannot open output stream"
-                        )
+                        val tempFile = File.createTempFile("sftp_dl_", ".tmp", context.cacheDir)
+                        try {
+                            sftpManager.downloadFile(targetItem.path, tempFile)
+                            context.contentResolver.openOutputStream(uri)?.use { out ->
+                                tempFile.inputStream().use { input ->
+                                    input.copyTo(out)
+                                }
+                            } ?: throw IllegalStateException(
+                                if (Strings.isZh) "无法创建目标文件流" else "Cannot open output stream"
+                            )
+                        } finally {
+                            tempFile.delete()
+                        }
                     }
                     Toast.makeText(context, "${targetItem.name}\n${Strings.downloadSuccess}", Toast.LENGTH_LONG).show()
                 } catch (e: CancellationException) {

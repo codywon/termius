@@ -2,15 +2,26 @@ package com.termius.clone
 
 import com.termius.clone.data.model.HostEntity
 import com.termius.clone.data.model.TerminalThemes
+import com.termius.clone.data.security.InMemoryHostKeyStore
 import com.termius.clone.data.security.KeyVaultManager
+import com.termius.clone.data.security.KnownHostsStore
+import com.termius.clone.data.security.TofuHostKeyVerifier
+import com.termius.clone.sftp.BoundedMemoryDestFile
 import com.termius.clone.util.AppUpdateManager
 import com.termius.clone.util.ChatImageLoader
 import com.termius.clone.util.ImageUtils
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.File
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.util.Base64
 
 /**
  * 安全加固、版本比对、SSRF 拦截与主题兼容性回归测试。
@@ -147,5 +158,85 @@ class SecurityAndUpdateTest {
         assertFalse(ImageUtils.looksLikeImageHeader(zipHeader))
         assertTrue(ImageUtils.hasImageExtension("screenshot.PNG"))
         assertFalse(ImageUtils.hasImageExtension("notes.txt"))
+    }
+
+    @Test
+    fun tofuHostKeyVerifierTrustsFirstKeyAndRejectsChangedKey() {
+        val store = InMemoryHostKeyStore()
+        var mismatchDetails: String? = null
+        val verifier = TofuHostKeyVerifier(store) { h, p, exp, act ->
+            mismatchDetails = "$h:$p:$exp->$act"
+        }
+
+        val kpg = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }
+        val keyA = kpg.generateKeyPair().public
+        val keyB = kpg.generateKeyPair().public
+
+        val wireBlob = net.schmizz.sshj.common.Buffer.PlainBuffer().putPublicKey(keyA).compactData
+        val expectedWireFp = "SHA256:" + Base64.getEncoder().withoutPadding()
+            .encodeToString(MessageDigest.getInstance("SHA-256").digest(wireBlob))
+        val derFp = "SHA256:" + Base64.getEncoder().withoutPadding()
+            .encodeToString(MessageDigest.getInstance("SHA-256").digest(keyA.encoded))
+        val actualFp = TofuHostKeyVerifier.computeFingerprint(keyA)
+        assertEquals(expectedWireFp, actualFp)
+        assertNotEquals(derFp, actualFp)
+
+        assertTrue(verifier.findExistingAlgorithms("10.0.0.5", 22).isEmpty())
+        assertTrue(verifier.verify("10.0.0.5", 22, keyA))
+        assertEquals(listOf("ssh-rsa"), verifier.findExistingAlgorithms("10.0.0.5", 22))
+        assertTrue(verifier.verify("10.0.0.5", 22, keyA))
+        assertNull(mismatchDetails)
+
+        // 主机指纹变更必须拒绝，并记录失配信息
+        assertFalse(verifier.verify("10.0.0.5", 22, keyB))
+        assertNotNull(mismatchDetails)
+
+        // 清除信任记录后允许重新信任新密钥
+        store.remove(KnownHostsStore.hostPortKey("10.0.0.5", 22))
+        assertTrue(verifier.verify("10.0.0.5", 22, keyB))
+    }
+
+    @Test
+    fun appUpdateExtractsAndComputesSha256() {
+        val expectedHash = "a".repeat(64)
+        assertEquals(
+            expectedHash,
+            AppUpdateManager.extractExpectedSha256("", "TermX-Mobile-v2.0.25-release.apk", "sha256:$expectedHash")
+        )
+
+        val notes = """
+            更新日志
+            SHA-256 (release APK): `$expectedHash`
+        """.trimIndent()
+        assertEquals(
+            expectedHash,
+            AppUpdateManager.extractExpectedSha256(notes, "TermX-Mobile-v2.0.25-release.apk", null)
+        )
+
+        val tmp = File.createTempFile("sha_test_", ".bin")
+        try {
+            tmp.writeBytes("hello-termx".toByteArray(Charsets.UTF_8))
+            val computed = AppUpdateManager.computeFileSha256(tmp)
+            assertEquals(64, computed.length)
+            assertEquals(computed, AppUpdateManager.computeFileSha256(tmp))
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun boundedMemoryDestFileRejectsOversizeAndIsolatesRetries() {
+        val attempt1 = BoundedMemoryDestFile(16)
+        attempt1.getOutputStream().write("partial-".toByteArray(Charsets.UTF_8))
+        val attempt2 = BoundedMemoryDestFile(16)
+        attempt2.getOutputStream().write("fresh-data".toByteArray(Charsets.UTF_8))
+        assertEquals("fresh-data", attempt2.bytes.toString(Charsets.UTF_8))
+
+        try {
+            attempt2.getOutputStream().write("too-long-payload".toByteArray(Charsets.UTF_8))
+            fail("Expected IllegalStateException when exceeding maxBytes")
+        } catch (_: IllegalStateException) {
+            // expected
+        }
     }
 }

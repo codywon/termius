@@ -14,8 +14,8 @@ object DangerousActionGuard {
     private const val REGEX_FLAGS = Pattern.CASE_INSENSITIVE or Pattern.DOTALL
     private val LINE_CONTINUATION_REGEX = Regex("""\\\r?\n""")
 
-    // 命令分隔起点与单命令内非分隔字符
-    private const val CMD_START = """(?:^|[;\s|&`(])(?:sudo\s+)?"""
+    // 命令分隔起点（兼容引号内嵌子命令、sudo 带参、绝对路径 /bin/rm 与反斜杠 \rm）与单命令内非分隔字符
+    private const val CMD_START = """(?:^|[;\s|&`("'])(?:sudo(?:\s+-[a-zA-Z]+(?:\s+[^-\s;|&"'][^\s;|&"']*)?)*\s+)?(?:/[^\s;|&"']*/|\\)?"""
     private const val IN_CMD = """[^\n;|&]*?"""
     private const val RM_FLAG = """(?:-[a-zA-Z]*[rf][a-zA-Z]*|--force|--recursive)"""
     private const val REC_FLAG = """(?:-[a-zA-Z]*R[a-zA-Z]*|--recursive)"""
@@ -91,9 +91,9 @@ object DangerousActionGuard {
     private val REMOTE_EXEC_AND_SCRIPT_PATTERNS = listOf(
         // curl | sh, wget | bash, base64 -d | sh
         Pattern.compile("""\b(?:curl|wget|base64\s+(?:-d|--decode))\b(?:"[^"]*"|'[^']*'|[^\n|])*?\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b""", REGEX_FLAGS),
-        // python / perl / ruby / node -c / -e 内联破坏调用 (限定在单条脚本参数引号内或未分隔子句内，绝不跨 && 误拦)
+        // shell / python / perl / ruby / node -c / -e 内联破坏调用 (限定在单条脚本参数引号内或未分隔子句内，绝不跨 && 误拦)
         Pattern.compile(
-            """${CMD_START}(?:python[23]?|perl|ruby|node(?:js)?)\b$IN_CMD\s-[ce]\s+(?:"(?:\\.|[^"])*?$SCRIPT_DESTRUCTIVE_KEYWORDS|'(?:\\.|[^'])*?$SCRIPT_DESTRUCTIVE_KEYWORDS|[^\n;|&]*?$SCRIPT_DESTRUCTIVE_KEYWORDS)""",
+            """${CMD_START}(?:(?:ba|z|da|k)?sh|python[23]?|perl|ruby|node(?:js)?)\b$IN_CMD\s-[ce]\s+(?:"(?:\\.|[^"])*?$SCRIPT_DESTRUCTIVE_KEYWORDS|'(?:\\.|[^'])*?$SCRIPT_DESTRUCTIVE_KEYWORDS|[^\n;|&]*?$SCRIPT_DESTRUCTIVE_KEYWORDS)""",
             REGEX_FLAGS
         )
     )

@@ -34,15 +34,13 @@ import com.termius.clone.data.model.AuthType
 import com.termius.clone.data.model.HostEntity
 import com.termius.clone.data.model.IdentityEntity
 import com.termius.clone.data.security.KeyVaultManager
+import com.termius.clone.terminal.session.SshClientFactory
 import com.termius.clone.ui.theme.*
 import com.termius.clone.util.Strings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import net.schmizz.sshj.SSHClient
-import net.schmizz.sshj.transport.verification.PromiscuousVerifier
-import net.schmizz.sshj.userauth.password.PasswordUtils
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -80,19 +78,31 @@ fun EditHostDialog(
         )
     }
     var isSaving by remember { mutableStateOf(false) }
+    var passwordDecryptFailed by remember(hostToEdit?.id) { mutableStateOf(false) }
+    var privateKeyDecryptFailed by remember(hostToEdit?.id) { mutableStateOf(false) }
+    var passphraseDecryptFailed by remember(hostToEdit?.id) { mutableStateOf(false) }
+    val anyCredentialDecryptFailed = passwordDecryptFailed || privateKeyDecryptFailed || passphraseDecryptFailed
+    var passwordEdited by remember(hostToEdit?.id) { mutableStateOf(false) }
+    var privateKeyEdited by remember(hostToEdit?.id) { mutableStateOf(false) }
+    var passphraseEdited by remember(hostToEdit?.id) { mutableStateOf(false) }
 
     LaunchedEffect(hostToEdit?.id) {
         if (hostToEdit != null && !isCredentialsReady) {
+            var passFailed = false
+            var keyFailed = false
+            var phraseFailed = false
             val (decPass, decKey, decPhrase) = withContext(Dispatchers.IO) {
-                Triple(
-                    runCatching { KeyVaultManager.decryptForUi(hostToEdit.password) }.getOrDefault(""),
-                    runCatching { KeyVaultManager.decryptForUi(hostToEdit.privateKey) }.getOrDefault(""),
-                    runCatching { KeyVaultManager.decryptForUi(hostToEdit.passphrase) }.getOrDefault("")
-                )
+                val p = runCatching { KeyVaultManager.decrypt(hostToEdit.password) }.getOrElse { passFailed = true; "" }
+                val k = runCatching { KeyVaultManager.decrypt(hostToEdit.privateKey) }.getOrElse { keyFailed = true; "" }
+                val ph = runCatching { KeyVaultManager.decrypt(hostToEdit.passphrase) }.getOrElse { phraseFailed = true; "" }
+                Triple(p, k, ph)
             }
             password = decPass
             privateKey = decKey
             passphrase = decPhrase
+            passwordDecryptFailed = passFailed
+            privateKeyDecryptFailed = keyFailed
+            passphraseDecryptFailed = phraseFailed
             isCredentialsReady = true
         }
     }
@@ -148,7 +158,7 @@ fun EditHostDialog(
                                     return@Button
                                 }
 
-                                if (authType == AuthType.KEY && privateKey.isBlank()) {
+                                if (authType == AuthType.KEY && privateKey.isBlank() && !(privateKeyDecryptFailed && !privateKeyEdited && hostToEdit?.privateKey?.isNotEmpty() == true)) {
                                     Toast.makeText(context, if (Strings.isZh) "请粘贴 SSH 私钥或切换为密码认证" else "Please provide SSH private key", Toast.LENGTH_LONG).show()
                                     return@Button
                                 }
@@ -165,9 +175,21 @@ fun EditHostDialog(
                                     try {
                                         val (encPass, encKey, encPhrase) = withContext(Dispatchers.IO) {
                                             Triple(
-                                                if (authType == AuthType.PASSWORD) KeyVaultManager.encrypt(password) else "",
-                                                if (authType == AuthType.KEY) KeyVaultManager.encrypt(privateKey.trim()) else "",
-                                                if (authType == AuthType.KEY) KeyVaultManager.encrypt(passphrase) else ""
+                                                when {
+                                                    authType != AuthType.PASSWORD -> ""
+                                                    passwordDecryptFailed && !passwordEdited && hostToEdit != null -> hostToEdit.password
+                                                    else -> KeyVaultManager.encrypt(password)
+                                                },
+                                                when {
+                                                    authType != AuthType.KEY -> ""
+                                                    privateKeyDecryptFailed && !privateKeyEdited && hostToEdit != null -> hostToEdit.privateKey
+                                                    else -> KeyVaultManager.encrypt(privateKey.trim())
+                                                },
+                                                when {
+                                                    authType != AuthType.KEY -> ""
+                                                    passphraseDecryptFailed && !passphraseEdited && !privateKeyEdited && hostToEdit != null -> hostToEdit.passphrase
+                                                    else -> KeyVaultManager.encrypt(passphrase)
+                                                }
                                             )
                                         }
                                         val host = (hostToEdit ?: HostEntity(
@@ -189,6 +211,12 @@ fun EditHostDialog(
                                         onSave(host)
                                     } catch (e: CancellationException) {
                                         throw e
+                                    } catch (e: Exception) {
+                                        Toast.makeText(
+                                            context,
+                                            if (Strings.isZh) "凭据加密保存失败: ${e.message}" else "Credential save failed: ${e.message}",
+                                            Toast.LENGTH_LONG
+                                        ).show()
                                     } finally {
                                         isSaving = false
                                     }
@@ -375,11 +403,22 @@ fun EditHostDialog(
                             modifier = Modifier.fillMaxWidth()
                         )
 
+                        if (anyCredentialDecryptFailed) {
+                            Text(
+                                text = if (Strings.isZh) "⚠️ 原保存凭据解密失败，已保留原密文；如需更新请重新输入。" else "⚠️ Failed to decrypt saved credential; existing ciphertext will be preserved unless you re-enter it.",
+                                color = ObsidianError,
+                                fontSize = 11.5.sp
+                            )
+                        }
+
                         when (authType) {
                             AuthType.PASSWORD -> {
                                 OutlinedTextField(
                                     value = password,
-                                    onValueChange = { password = it },
+                                    onValueChange = {
+                                        password = it
+                                        passwordEdited = true
+                                    },
                                     label = { Text(if (Strings.isZh) "登录密码" else "Password") },
                                     visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                                     trailingIcon = {
@@ -399,7 +438,10 @@ fun EditHostDialog(
                             AuthType.KEY -> {
                                 OutlinedTextField(
                                     value = privateKey,
-                                    onValueChange = { privateKey = it },
+                                    onValueChange = {
+                                        privateKey = it
+                                        privateKeyEdited = true
+                                    },
                                     label = { Text(if (Strings.isZh) "私钥内容 (OpenSSH / PEM / Ed25519) *" else "Private Key *") },
                                     placeholder = { Text("-----BEGIN OPENSSH PRIVATE KEY-----\n...") },
                                     trailingIcon = {
@@ -407,6 +449,7 @@ fun EditHostDialog(
                                             val clipText = clipboard.getText()?.text
                                             if (!clipText.isNullOrBlank()) {
                                                 privateKey = clipText.trim()
+                                                privateKeyEdited = true
                                             }
                                         }) {
                                             Icon(Icons.Default.ContentPaste, contentDescription = null, tint = theme.primary)
@@ -419,7 +462,10 @@ fun EditHostDialog(
                                 )
                                 OutlinedTextField(
                                     value = passphrase,
-                                    onValueChange = { passphrase = it },
+                                    onValueChange = {
+                                        passphrase = it
+                                        passphraseEdited = true
+                                    },
                                     label = { Text(if (Strings.isZh) "密码短语 Passphrase (选填)" else "Passphrase (Optional)") },
                                     visualTransformation = PasswordVisualTransformation(),
                                     singleLine = true,
@@ -503,58 +549,40 @@ fun EditHostDialog(
                                     handshakeSuccess = false
 
                                     val (ok, msg) = withContext(Dispatchers.IO) {
-                                        var client: SSHClient? = null
+                                        var client: net.schmizz.sshj.SSHClient? = null
                                         try {
-                                            com.termius.clone.TermiusApplication.setupBouncyCastle()
-                                            client = SSHClient().apply {
-                                                addHostKeyVerifier(PromiscuousVerifier())
-                                                connectTimeout = 8_000
-                                                timeout = 8_000
-                                            }
                                             val start = System.currentTimeMillis()
-                                            client.connect(trimmedTarget, targetPort)
-
                                             val effectiveUser = if (authType == AuthType.IDENTITY_REF && selectedIdentity != null) {
                                                 selectedIdentity.username.ifBlank { targetUser }
                                             } else {
                                                 targetUser
                                             }
-
-                                            when (authType) {
-                                                AuthType.PASSWORD -> client.authPassword(effectiveUser, password)
-                                                AuthType.KEY -> {
-                                                    val trimmedKey = privateKey.trim()
-                                                    val keyProvider = if (passphrase.isNotEmpty()) {
-                                                        client.loadKeys(trimmedKey, null, PasswordUtils.createOneOff(passphrase.toCharArray()))
-                                                    } else {
-                                                        client.loadKeys(trimmedKey, null, null)
-                                                    }
-                                                    client.authPublickey(effectiveUser, keyProvider)
-                                                }
+                                            val (resolvedAuth, resolvedPass, resolvedKey, resolvedPhrase) = when (authType) {
+                                                AuthType.PASSWORD -> listOf(AuthType.PASSWORD, password, "", "")
+                                                AuthType.KEY -> listOf(AuthType.KEY, "", privateKey.trim(), passphrase)
                                                 AuthType.IDENTITY_REF -> {
                                                     val ident = selectedIdentity!!
                                                     val decKey = KeyVaultManager.decrypt(ident.privateKey)
                                                     if (decKey.isNotEmpty()) {
-                                                        val decPhrase = KeyVaultManager.decrypt(ident.passphrase)
-                                                        val keyProvider = if (decPhrase.isNotEmpty()) {
-                                                            client.loadKeys(decKey, null, PasswordUtils.createOneOff(decPhrase.toCharArray()))
-                                                        } else {
-                                                            client.loadKeys(decKey, null, null)
-                                                        }
-                                                        client.authPublickey(effectiveUser, keyProvider)
+                                                        listOf(AuthType.KEY, "", decKey, KeyVaultManager.decrypt(ident.passphrase))
                                                     } else {
-                                                        val decPass = KeyVaultManager.decrypt(ident.password)
-                                                        client.authPassword(effectiveUser, decPass)
+                                                        listOf(AuthType.PASSWORD, KeyVaultManager.decrypt(ident.password), "", "")
                                                     }
                                                 }
                                             }
-
-                                            if (!client.isAuthenticated) {
-                                                false to (if (Strings.isZh) "SSH 认证失败，请检查凭据" else "SSH authentication failed")
-                                            } else {
-                                                val ping = System.currentTimeMillis() - start
-                                                true to (if (Strings.isZh) "连接与认证成功 (网络延迟: ${ping}ms)" else "Connected & Authenticated! (${ping}ms)")
-                                            }
+                                            client = SshClientFactory.connectAndAuthenticateRaw(
+                                                hostname = trimmedTarget,
+                                                port = targetPort,
+                                                username = effectiveUser,
+                                                authType = resolvedAuth as AuthType,
+                                                plainPassword = resolvedPass as String,
+                                                plainPrivateKey = resolvedKey as String,
+                                                plainPassphrase = resolvedPhrase as String,
+                                                connectTimeoutMs = 8_000,
+                                                readTimeoutMs = 8_000
+                                            )
+                                            val ping = System.currentTimeMillis() - start
+                                            true to (if (Strings.isZh) "连接与认证成功 (网络延迟: ${ping}ms)" else "Connected & Authenticated! (${ping}ms)")
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (e: Exception) {

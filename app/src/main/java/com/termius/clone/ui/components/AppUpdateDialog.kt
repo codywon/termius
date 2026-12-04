@@ -207,12 +207,9 @@ fun AppUpdateDialog(
                                     cleanReleaseNotes(state.info.releaseNotes)
                                 }
 
-                                // 标准库 Markwon 渲染
-                                MarkdownText(
-                                    markdown = displayNotes,
-                                    textColor = theme.textPrimary,
-                                    linkColor = theme.primary,
-                                    fontSizeSp = 13f,
+                                MarkdownRenderer(
+                                    content = displayNotes,
+                                    isUser = false,
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }

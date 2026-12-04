@@ -157,11 +157,11 @@ object AgentExecutionManager {
     ) {
         val appContext = context.applicationContext ?: context
         val configManager = AiConfigManager(appContext)
-        val aiConfig = configManager.loadConfig()
         val client = getOrInitAgentClient(appContext)
 
         val oldJobToCancel: Job?
         val oldDeferredToReject: CompletableDeferred<Boolean>?
+        var interruptedSessionSnapshot: Triple<String, String, String>? = null
         val myEpoch: Long
         val launchedJob: Job
 
@@ -171,12 +171,21 @@ object AgentExecutionManager {
                 return
             }
 
+            val prevState = _state.value
+            val prevSessionId = prevState.sessionId
+            if (prevState.isGenerating && prevSessionId != null && prevSessionId != sessionId) {
+                val partialChunk = prevState.currentChunkText.trim()
+                val partialReasoning = prevState.currentReasoningText
+                if (partialChunk.isNotBlank() || partialReasoning.isNotBlank()) {
+                    interruptedSessionSnapshot = Triple(prevSessionId, partialChunk, partialReasoning)
+                }
+            }
+
             myEpoch = executionEpoch.incrementAndGet()
             oldJobToCancel = activeJob
             oldDeferredToReject = pendingApprovalDeferred
             pendingApprovalDeferred = null
 
-            toolRegistry?.currentAiSessionId = sessionId
             _state.value = AgentExecutionState(
                 sessionId = sessionId,
                 isGenerating = true,
@@ -198,9 +207,21 @@ object AgentExecutionManager {
                         Log.w(TAG, "Failed to acquire foreground task: ${e.message}")
                     }
 
+                    val aiConfig = configManager.loadConfig()
                     client.chatStream(
                         config = aiConfig,
                         conversationHistory = updatedMessages,
+                        sessionId = sessionId,
+                        imageResolver = { token -> configManager.resolveBlob(token) },
+                        onStepReset = onStepReset@{ content, reasoning ->
+                            synchronized(stateLock) {
+                                if (executionEpoch.get() != myEpoch) return@onStepReset
+                                _state.value = _state.value.copy(
+                                    currentChunkText = content,
+                                    currentReasoningText = reasoning
+                                )
+                            }
+                        },
                         onChunk = onChunk@{ delta, isThinking ->
                             synchronized(stateLock) {
                                 if (executionEpoch.get() != myEpoch) return@onChunk
@@ -306,6 +327,24 @@ object AgentExecutionManager {
             activeJob = launchedJob
         }
 
+        interruptedSessionSnapshot?.let { (prevSid, partialChunk, partialReasoning) ->
+            executionScope.launch {
+                runCatching {
+                    if (configManager.hasSession(prevSid)) {
+                        val existing = configManager.loadMessages(prevSid, expandBlobs = false)
+                        val savedContent = if (partialChunk.isNotBlank()) {
+                            "$partialChunk\n\n*(切换会话后已自动中断)*"
+                        } else {
+                            "*(切换会话后已自动中断)*"
+                        }
+                        configManager.saveMessages(
+                            prevSid,
+                            existing + AiChatMessage.assistant(content = savedContent, reasoning = partialReasoning)
+                        )
+                    }
+                }
+            }
+        }
         oldDeferredToReject?.complete(false)
         oldJobToCancel?.cancel()
         launchedJob.start()

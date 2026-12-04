@@ -289,6 +289,7 @@ private fun resolveImageSource(destination: String, inlineImages: List<String>):
     }
     val lower = destination.lowercase()
     return when {
+        destination.startsWith(com.termius.clone.data.local.AiConfigManager.BLOB_TOKEN_PREFIX) -> destination
         lower.startsWith("data:image/png") || lower.startsWith("data:image/jpeg") ||
                 lower.startsWith("data:image/jpg") || lower.startsWith("data:image/webp") ||
                 lower.startsWith("data:image/gif") -> destination

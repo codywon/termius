@@ -323,14 +323,18 @@ class TerminalBuffer(
         wrapPending = false
     }
 
-    fun newLine() = synchronized(lock) {
-        cursorCol = 0
+    fun lineFeed() = synchronized(lock) {
         wrapPending = false
         if (cursorRow == scrollBottom) {
             scrollUp()
         } else if (cursorRow < rows - 1) {
             cursorRow++
         }
+    }
+
+    fun newLine() = synchronized(lock) {
+        cursorCol = 0
+        lineFeed()
     }
 
     fun reverseIndex() = synchronized(lock) {
@@ -444,7 +448,7 @@ class TerminalBuffer(
                 clearLine(1)
                 wrapPending = false
             }
-            2 -> { // 全屏清除 (将当前屏的非空内容保存到历史以供回溯翻看)
+            2 -> { // 全屏清除 (将当前屏的非空内容保存到历史以供回溯翻看，按 VT100 规范保留光标坐标)
                 if (!isUsingAltScreen) {
                     for (r in 0 until rows) {
                         val row = mainScreen.getOrNull(r)
@@ -457,8 +461,6 @@ class TerminalBuffer(
                 for (r in 0 until rows) {
                     screen.getOrNull(r)?.clear()
                 }
-                cursorRow = 0
-                cursorCol = 0
                 wrapPending = false
             }
             3 -> { // 全屏清除并清空历史滚动缓冲区

@@ -21,9 +21,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.math.BigInteger
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -39,7 +41,8 @@ data class UpdateInfo(
     val mirrorUrls: List<String>,
     val fileSize: Long,
     val publishedAt: String,
-    val isManual: Boolean = false
+    val isManual: Boolean = false,
+    val expectedSha256: String? = null
 )
 
 /**
@@ -208,6 +211,8 @@ object AppUpdateManager {
             val assets = json.optJSONArray("assets")
             var targetDownloadUrl = ""
             var targetFileSize = 0L
+            var matchedAssetName = ""
+            var matchedAssetDigest = ""
 
             if (assets != null) {
                 for (i in 0 until assets.length()) {
@@ -218,6 +223,8 @@ object AppUpdateManager {
                         if (assetName.contains("release", ignoreCase = true) || targetDownloadUrl.isEmpty()) {
                             targetDownloadUrl = asset.optString("browser_download_url", "")
                             targetFileSize = asset.optLong("size", 0L)
+                            matchedAssetName = assetName
+                            matchedAssetDigest = asset.optString("digest", "")
                             if (assetName.contains("release", ignoreCase = true)) {
                                 break
                             }
@@ -231,6 +238,7 @@ object AppUpdateManager {
             }
 
             val mirrorUrls = MIRROR_PREFIXES.map { "$it$targetDownloadUrl" }
+            val expectedSha256 = extractExpectedSha256(releaseNotes, matchedAssetName, matchedAssetDigest)
             val updateInfo = UpdateInfo(
                 tagName = tagName,
                 versionName = tagName.removePrefix("v").removePrefix("V"),
@@ -240,7 +248,8 @@ object AppUpdateManager {
                 mirrorUrls = mirrorUrls,
                 fileSize = targetFileSize,
                 publishedAt = publishedAt,
-                isManual = isManual
+                isManual = isManual,
+                expectedSha256 = expectedSha256
             )
 
             setLastCheckTimestamp(context, System.currentTimeMillis())
@@ -257,6 +266,101 @@ object AppUpdateManager {
         val name: String,
         val url: String
     )
+
+    internal fun extractExpectedSha256(
+        releaseNotes: String,
+        assetName: String,
+        assetDigest: String? = null
+    ): String? {
+        if (!assetDigest.isNullOrBlank()) {
+            val digestMatch = Regex("""sha256:([a-fA-F0-9]{64})""", RegexOption.IGNORE_CASE)
+                .find(assetDigest.trim())
+            if (digestMatch != null) {
+                return digestMatch.groupValues[1].lowercase(Locale.ROOT)
+            }
+        }
+        val shaLineRegex = Regex("""sha-?256[^\n]*?([a-fA-F0-9]{64})""", RegexOption.IGNORE_CASE)
+        val candidates = releaseNotes.lines().mapNotNull { line ->
+            val match = shaLineRegex.find(line) ?: return@mapNotNull null
+            line to match.groupValues[1].lowercase(Locale.ROOT)
+        }
+        if (candidates.isEmpty()) return null
+        if (assetName.isNotBlank()) {
+            candidates.firstOrNull { (line, _) -> line.contains(assetName, ignoreCase = true) }?.let { return it.second }
+        }
+        return candidates.firstOrNull { (line, _) -> line.contains("release", ignoreCase = true) }?.second
+            ?: candidates.singleOrNull()?.second
+    }
+
+    internal fun computeFileSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractCertSha256Set(packageInfo: android.content.pm.PackageInfo?): Set<String> {
+        if (packageInfo == null) return emptySet()
+        val rawSignatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = packageInfo.signingInfo
+            val fromSigningInfo = if (signingInfo != null) {
+                if (signingInfo.hasMultipleSigners()) {
+                    signingInfo.apkContentsSigners
+                } else {
+                    signingInfo.signingCertificateHistory ?: signingInfo.apkContentsSigners
+                }
+            } else {
+                null
+            }
+            fromSigningInfo?.takeIf { it.isNotEmpty() } ?: packageInfo.signatures
+        } else {
+            packageInfo.signatures
+        } ?: return emptySet()
+        val md = MessageDigest.getInstance("SHA-256")
+        return rawSignatures.map { sig ->
+            md.reset()
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hasMatchingSigningCertificate(context: Context, apkFile: File): Boolean {
+        return try {
+            val pm = context.packageManager
+            val installedFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                PackageManager.GET_SIGNATURES
+            }
+            val archiveFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+            } else {
+                PackageManager.GET_SIGNATURES
+            }
+            val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(installedFlags.toLong()))
+            } else {
+                pm.getPackageInfo(context.packageName, installedFlags)
+            }
+            val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(archiveFlags.toLong()))
+            } else {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, archiveFlags)
+            }
+            val installedCerts = extractCertSha256Set(installedInfo)
+            val archiveCerts = extractCertSha256Set(archiveInfo)
+            installedCerts.isNotEmpty() && archiveCerts.any { it in installedCerts }
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     private fun isValidApkArchive(context: Context, apkFile: File): Boolean {
         return try {
@@ -381,13 +485,17 @@ object AppUpdateManager {
                         }
                     }
 
-                    // 严格完整性与 APK 包合法性校验（在临时文件校验通过后再原子替换目标文件）
+                    // 严格完整性、签名证书与 SHA-256 校验（在临时文件校验通过后再原子替换目标文件）
                     val actualSize = if (tempFile.exists()) tempFile.length() else 0L
                     val minSizeValid = actualSize > 3L * 1024L * 1024L
                     val contentLengthValid = bodyContentLength <= 0L || actualSize == bodyContentLength
                     val infoSizeValid = info.fileSize <= 0L || actualSize == info.fileSize
+                    val sha256Valid = info.expectedSha256 == null ||
+                        computeFileSha256(tempFile).equals(info.expectedSha256, ignoreCase = true)
 
-                    if (minSizeValid && contentLengthValid && infoSizeValid && isValidApkArchive(context, tempFile)) {
+                    if (minSizeValid && contentLengthValid && infoSizeValid && sha256Valid &&
+                        isValidApkArchive(context, tempFile) && hasMatchingSigningCertificate(context, tempFile)
+                    ) {
                         if (targetFile.exists()) {
                             targetFile.delete()
                         }
@@ -399,7 +507,7 @@ object AppUpdateManager {
                         return@withLock Result.success(targetFile)
                     } else {
                         tempFile.delete()
-                        throw IOException("APK 校验失败 (actual=$actualSize, contentLength=$bodyContentLength, expected=${info.fileSize})")
+                        throw IOException("APK 完整性或签名校验失败 (actual=$actualSize, expected=${info.fileSize}, sha256Match=$sha256Valid)")
                     }
                 } catch (e: CancellationException) {
                     runCatching { tempFile.delete() }

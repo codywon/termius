@@ -5,7 +5,6 @@ import com.termius.clone.data.model.AuthType
 import com.termius.clone.data.model.HostEntity
 import com.termius.clone.data.model.IdentityEntity
 import com.termius.clone.service.SshForegroundService
-import com.termius.clone.terminal.tunnel.TunnelManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -114,7 +113,6 @@ object SessionManager {
 
     fun closeSession(context: Context, id: String) {
         var closedSession: SshSession? = null
-        var shouldStopHostTunnels = false
 
         synchronized(this) {
             val session = _sessions.value.find { it.id == id }
@@ -126,16 +124,9 @@ object SessionManager {
             if (_currentSessionId.value == id) {
                 _currentSessionId.value = remaining.lastOrNull()?.id
             }
-
-            if (session != null && remaining.none { it.host.id == session.host.id }) {
-                shouldStopHostTunnels = true
-            }
         }
 
         closedSession?.destroy()
-        if (shouldStopHostTunnels) {
-            closedSession?.let { TunnelManager.stopTunnelsForHost(it.host.id) }
-        }
         updateForegroundService(context)
     }
 
@@ -156,7 +147,6 @@ object SessionManager {
         for (session in toDestroy) {
             session.destroy()
         }
-        TunnelManager.stopTunnelsForHost(hostId)
         updateForegroundService(context)
     }
 

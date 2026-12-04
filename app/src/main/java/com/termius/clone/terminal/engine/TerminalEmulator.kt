@@ -115,7 +115,7 @@ class TerminalEmulator(val buffer: TerminalBuffer) {
                 buffer.cursorCol = 0
                 buffer.resetWrapPending()
             }
-            0x0A, 0x0B, 0x0C -> buffer.newLine() // '\n', '\v', '\f'
+            0x0A, 0x0B, 0x0C -> buffer.lineFeed() // '\n', '\v', '\f' (按 VT100 规范下移一行但不归零列号)
             0x08 -> { // '\b'
                 if (buffer.cursorCol > 0) buffer.cursorCol--
                 buffer.resetWrapPending()
@@ -188,7 +188,7 @@ class TerminalEmulator(val buffer: TerminalBuffer) {
                     buffer.cursorCol--
                     buffer.resetWrapPending()
                 }
-                0x0A, 0x0B, 0x0C -> buffer.newLine()
+                0x0A, 0x0B, 0x0C -> buffer.lineFeed()
                 0x0D -> {
                     buffer.cursorCol = 0
                     buffer.resetWrapPending()

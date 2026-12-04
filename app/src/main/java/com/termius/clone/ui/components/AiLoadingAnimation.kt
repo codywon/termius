@@ -2,22 +2,18 @@ package com.termius.clone.ui.components
 
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.StartOffset
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -25,10 +21,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -92,63 +86,7 @@ fun ClaudeOrbitLoading(
 }
 
 /**
- * 2. OpenAI / ChatGPT 经典弹性波浪三连点跳跃动画
- */
-@Composable
-fun OpenAiWaveDotsLoading(
-    modifier: Modifier = Modifier,
-    color: Color = Color.Unspecified,
-    dotSize: Dp = 5.dp,
-    spaceBetween: Dp = 4.dp
-) {
-    val theme = LocalAppTheme.current
-    val effectiveColor = if (color != Color.Unspecified) color else theme.textPrimary
-
-    val infiniteTransition = rememberInfiniteTransition(label = "wave_transition")
-
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(spaceBetween),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        for (i in 0..2) {
-            val delayMillis = i * 160
-            val fraction by infiniteTransition.animateFloat(
-                initialValue = 0f,
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(
-                    animation = keyframes {
-                        durationMillis = 1000
-                        0f at 0
-                        1f at 350
-                        0f at 700
-                        0f at 1000
-                    },
-                    initialStartOffset = StartOffset(delayMillis),
-                    repeatMode = RepeatMode.Restart
-                ),
-                label = "dot_$i"
-            )
-
-            val offsetY = -fraction * 4.dp.value
-            val alpha = 0.35f + 0.65f * fraction
-
-            Box(
-                modifier = Modifier
-                    .size(dotSize)
-                    .graphicsLayer {
-                        translationY = offsetY * density
-                        this.alpha = alpha
-                    }
-                    .clip(CircleShape)
-                    .background(effectiveColor)
-            )
-        }
-    }
-}
-
-/**
- * 3. 正在执行工具动作/命令时的专业状态胶囊卡片（带轨迹旋转）
+ * 2. 正在执行工具动作/命令时的专业状态胶囊卡片（带轨迹旋转）
  */
 @Composable
 fun AiActionOrbitStatusCard(

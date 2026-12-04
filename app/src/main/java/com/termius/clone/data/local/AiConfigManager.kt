@@ -27,7 +27,7 @@ class AiConfigManager(context: Context) {
         private const val KEY_CURRENT_SESSION_ID = "ai_current_session_id"
         private const val KEY_LEGACY_HISTORY = "ai_chat_history"
         private const val PREFIX_SESSION_MESSAGES = "ai_messages_"
-        private const val BLOB_TOKEN_PREFIX = "txblob:"
+        const val BLOB_TOKEN_PREFIX = "txblob:"
         private const val BLOB_OFFLOAD_THRESHOLD = 256
         private val BLOB_TOKEN_REGEX = Regex("""txblob:([a-fA-F0-9]{40})""")
         private val SHA1_HEX_REGEX = Regex("""^[a-fA-F0-9]{40}$""")
@@ -160,7 +160,9 @@ class AiConfigManager(context: Context) {
     // 消息读写 (按 SessionId 隔离，超长 Base64 图像载荷落盘卸载)
     // ==========================================
 
-    fun loadMessages(sessionId: String): List<AiChatMessage> {
+    fun resolveBlob(tokenOrPayload: String): String = restoreImageBlob(tokenOrPayload)
+
+    fun loadMessages(sessionId: String, expandBlobs: Boolean = false): List<AiChatMessage> {
         val json = prefs.getString(PREFIX_SESSION_MESSAGES + sessionId, null) ?: return emptyList()
         return try {
             val type = object : TypeToken<List<AiChatMessage>>() {}.type
@@ -173,11 +175,11 @@ class AiConfigManager(context: Context) {
                     reasoningContent = msg.safeReasoning,
                     toolCallsJson = msg.safeToolCalls,
                     toolCallId = msg.safeToolCallId,
-                    images = msg.safeImages.map { restoreImageBlob(it) },
+                    images = if (expandBlobs) msg.safeImages.map { restoreImageBlob(it) } else msg.safeImages,
                     attachedFileName = msg.safeAttachedFileName,
                     attachedFileSize = msg.attachedFileSize,
                     fileContextText = msg.safeFileContextText,
-                    inlineImages = msg.safeInlineImages.map { restoreImageBlob(it) },
+                    inlineImages = if (expandBlobs) msg.safeInlineImages.map { restoreImageBlob(it) } else msg.safeInlineImages,
                     timestamp = msg.timestamp,
                     isThinking = msg.isThinking,
                     isError = msg.isError

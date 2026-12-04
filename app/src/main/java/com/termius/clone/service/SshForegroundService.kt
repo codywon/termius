@@ -66,11 +66,7 @@ class SshForegroundService : Service() {
 
         private val activeTaskCount = AtomicInteger(0)
 
-        var isRunning: Boolean = false
-            private set
-
         private fun updateRunningState(running: Boolean) {
-            isRunning = running
             _runningFlow.value = running
         }
 

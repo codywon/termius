@@ -32,12 +32,8 @@ import com.termius.clone.data.local.AppDatabase
 import com.termius.clone.data.model.HostEntity
 import com.termius.clone.terminal.session.SessionManager
 import com.termius.clone.terminal.session.SessionState
-import com.termius.clone.ui.components.AppUpdateDialog
-import com.termius.clone.ui.components.UpdateUiState
 import com.termius.clone.ui.theme.*
-import com.termius.clone.util.AppUpdateManager
 import com.termius.clone.util.Strings
-import com.termius.clone.util.UpdateCheckResult
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -494,6 +490,10 @@ fun ConnectBotHostItem(
 
                 // 右侧：三点操作菜单
                 Box {
+                    val context = LocalContext.current
+                    var hasKnownFingerprint by remember(showMenu, host.hostname, host.port) {
+                        mutableStateOf(com.termius.clone.data.security.KnownHostsStore.hasFingerprint(host.hostname, host.port))
+                    }
                     IconButton(
                         onClick = { showMenu = true },
                         modifier = Modifier.size(36.dp)
@@ -543,6 +543,22 @@ fun ConnectBotHostItem(
                                 onDuplicate()
                             }
                         )
+                        if (hasKnownFingerprint) {
+                            DropdownMenuItem(
+                                text = { Text(if (Strings.isZh) "重置主机指纹" else "Reset Host Key", color = theme.textPrimary) },
+                                leadingIcon = { Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = theme.textSecondary) },
+                                onClick = {
+                                    showMenu = false
+                                    com.termius.clone.data.security.KnownHostsStore.removeFingerprint(host.hostname, host.port)
+                                    hasKnownFingerprint = false
+                                    Toast.makeText(
+                                        context,
+                                        if (Strings.isZh) "已清除 ${host.hostname}:${host.port} 的主机指纹" else "Host key reset for ${host.hostname}:${host.port}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text(Strings.delete, color = Color(0xFFEF4444)) },
                             leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = Color(0xFFEF4444)) },

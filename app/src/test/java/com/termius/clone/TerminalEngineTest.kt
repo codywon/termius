@@ -400,6 +400,28 @@ class TerminalEngineTest {
         assertNull("并发输入与 resize 不应抛出异常", failure.get())
     }
 
+    @Test
+    fun testVt100BareLineFeedAndClearScreenPreserveCursorColumn() {
+        val buffer = TerminalBuffer(cols = 20, rows = 5)
+        val emulator = TerminalEmulator(buffer)
+
+        // 裸 \n 只下移一行并保留列号；\r\n 才归零列号
+        emulator.processInput("AB\nC")
+        assertEquals(1, buffer.cursorRow)
+        assertEquals(3, buffer.cursorCol)
+        assertEquals("  C", buffer.getLineString(1).trimEnd())
+
+        emulator.processInput("\r\nD")
+        assertEquals(2, buffer.cursorRow)
+        assertEquals(1, buffer.cursorCol)
+
+        // ESC[2J 清屏不应把光标强行归零到 (0, 0)
+        emulator.processInput("\u001B[3;6H\u001B[2J")
+        assertEquals(2, buffer.cursorRow)
+        assertEquals(5, buffer.cursorCol)
+        assertEquals("", buffer.getLineString(0).trim())
+    }
+
     private fun snapshot(buffer: TerminalBuffer): List<String> = (0 until buffer.rows).map { row ->
         buffer.getLineString(row)
     }

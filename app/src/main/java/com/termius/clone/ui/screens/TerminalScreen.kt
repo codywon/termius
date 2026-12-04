@@ -180,20 +180,25 @@ fun TerminalScreen(
                                             isManualDisconnect -> StatusMuted
                                             else -> StatusRed
                                         }
-                                        val pulseTransition = rememberInfiniteTransition(label = "tabStatePulse")
-                                        val pulseAlpha by pulseTransition.animateFloat(
-                                            initialValue = 0.35f,
-                                            targetValue = 1f,
-                                            animationSpec = infiniteRepeatable(
-                                                animation = tween(720),
-                                                repeatMode = RepeatMode.Reverse
-                                            ),
-                                            label = "tabStatePulseAlpha"
-                                        )
+                                        val dotAlpha = if (isRecovering) {
+                                            val pulseTransition = rememberInfiniteTransition(label = "tabStatePulse")
+                                            val pulseAlpha by pulseTransition.animateFloat(
+                                                initialValue = 0.35f,
+                                                targetValue = 1f,
+                                                animationSpec = infiniteRepeatable(
+                                                    animation = tween(720),
+                                                    repeatMode = RepeatMode.Reverse
+                                                ),
+                                                label = "tabStatePulseAlpha"
+                                            )
+                                            pulseAlpha
+                                        } else {
+                                            1f
+                                        }
                                         Box(
                                             modifier = Modifier
                                                 .size(if (isLandscape) 6.dp else 7.dp)
-                                                .alpha(if (isRecovering) pulseAlpha else 1f)
+                                                .alpha(dotAlpha)
                                                 .background(dotColor, CircleShape)
                                         )
 

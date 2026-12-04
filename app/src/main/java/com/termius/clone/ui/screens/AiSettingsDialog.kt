@@ -26,8 +26,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.termius.clone.data.model.AiAgentConfig
 import com.termius.clone.ui.theme.LocalAppTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -224,46 +226,53 @@ fun AiSettingsDialog(
                                         }
                                         isFetchingModels = true
                                         modelFetchMessage = ""
-                                        coroutineScope.launch(Dispatchers.IO) {
+                                        coroutineScope.launch {
                                             try {
-                                                val clean = baseUrl.trim().trimEnd('/')
-                                                val endpoint = if (clean.endsWith("/v1")) "$clean/models" else "$clean/v1/models"
-                                                val url = URL(endpoint)
-                                                val conn = (url.openConnection() as HttpURLConnection).apply {
-                                                    requestMethod = "GET"
-                                                    connectTimeout = 8000
-                                                    readTimeout = 12000
-                                                    if (apiKey.isNotBlank()) {
-                                                        setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
-                                                    }
-                                                }
-                                                val code = conn.responseCode
-                                                if (code in 200..299) {
-                                                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                                                    val json = JSONObject(body)
-                                                    val dataArray = json.optJSONArray("data") ?: json.optJSONArray("models")
-                                                    val list = mutableListOf<String>()
-                                                    if (dataArray != null) {
-                                                        for (i in 0 until dataArray.length()) {
-                                                            val item = dataArray.opt(i)
-                                                            if (item is JSONObject) {
-                                                                val id = item.optString("id", "").ifBlank { item.optString("name", "") }
-                                                                if (id.isNotBlank()) list.add(id)
-                                                            } else if (item is String && item.isNotBlank()) {
-                                                                list.add(item)
+                                                val (msg, models) = withContext(Dispatchers.IO) {
+                                                    val clean = baseUrl.trim().trimEnd('/')
+                                                    val endpoint = if (clean.endsWith("/v1")) "$clean/models" else "$clean/v1/models"
+                                                    val url = URL(endpoint)
+                                                    var conn: HttpURLConnection? = null
+                                                    try {
+                                                        conn = (url.openConnection() as HttpURLConnection).apply {
+                                                            requestMethod = "GET"
+                                                            connectTimeout = 8000
+                                                            readTimeout = 12000
+                                                            if (apiKey.isNotBlank()) {
+                                                                setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
                                                             }
                                                         }
+                                                        val code = conn.responseCode
+                                                        if (code in 200..299) {
+                                                            val body = conn.inputStream.bufferedReader().use { it.readText() }
+                                                            val json = JSONObject(body)
+                                                            val dataArray = json.optJSONArray("data") ?: json.optJSONArray("models")
+                                                            val list = mutableListOf<String>()
+                                                            if (dataArray != null) {
+                                                                for (i in 0 until dataArray.length()) {
+                                                                    val item = dataArray.opt(i)
+                                                                    if (item is JSONObject) {
+                                                                        val id = item.optString("id", "").ifBlank { item.optString("name", "") }
+                                                                        if (id.isNotBlank()) list.add(id)
+                                                                    } else if (item is String && item.isNotBlank()) {
+                                                                        list.add(item)
+                                                                    }
+                                                                }
+                                                            }
+                                                            val status = if (list.isNotEmpty()) "成功获取 ${list.size} 个模型" else "未能解析到模型列表"
+                                                            status to list
+                                                        } else {
+                                                            "拉取失败 (HTTP $code)" to emptyList()
+                                                        }
+                                                    } finally {
+                                                        conn?.disconnect()
                                                     }
-                                                    fetchedModels = list
-                                                    if (list.isNotEmpty()) {
-                                                        showModelDropdown = true
-                                                        modelFetchMessage = "成功获取 ${list.size} 个模型"
-                                                    } else {
-                                                        modelFetchMessage = "未能解析到模型列表"
-                                                    }
-                                                } else {
-                                                    modelFetchMessage = "拉取失败 (HTTP $code)"
                                                 }
+                                                fetchedModels = models
+                                                showModelDropdown = models.isNotEmpty()
+                                                modelFetchMessage = msg
+                                            } catch (e: CancellationException) {
+                                                throw e
                                             } catch (e: Exception) {
                                                 modelFetchMessage = "连接出错: ${e.message}"
                                             } finally {
